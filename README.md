@@ -37,6 +37,8 @@ Run `npm start` under a supervisor. Proxy HTTPS to `127.0.0.1:3000` and persist 
 
 The bridge checks Telegram’s secret header and matches both the sender and private chat ID. Groups, forwards and bot messages are ignored. Your Dot gets a signed event with an opaque reference. Only your authenticated account can fetch the message or reply. The bridge verifies the callback before delivery. You can restrict it further with `CALLBACK_ORIGIN`.
 
+Telegram shows typing while your Dot works, then switches to the matching upload indicator for photos, videos and GIFs, voice notes or files (including music). The bridge refreshes the status every four seconds and stops when the reply finishes. If the task stalls, it stops after 45 seconds waiting for a read or two minutes after a read. Activity never holds up a reply.
+
 SQLite holds encrypted content and subscription details. Message IDs, times and delivery state are visible in the database. Messages expire after 24 hours. Unsubscribing clears the inbox content. Use a fresh database if you change the bot, owner, key or OAuth identity.
 
 Duplicate updates are ignored. Events retry with a stable ID. Text and files share one reply slot. If Telegram accepts a reply but the connection drops before the receipt arrives, the state stays `uncertain`. Check Telegram before doing anything else.

@@ -43,6 +43,7 @@ async function fixture(t) {
       .sign(privateKey)
   const token = await jwt()
   const events = [],
+    actions = [],
     sent = []
   const secret = randomBytes(32)
   const sub = {
@@ -79,7 +80,13 @@ async function fixture(t) {
         result: { file_id: 'refreshed', file_unique_id: 'stable', file_path: 'photos/sample.jpg' },
       })
     if (url.endsWith('/photos/sample.jpg')) return new Response(photo)
+    if (url === 'https://api.telegram.org/bot' + cfg.token + '/sendChatAction') {
+      actions.push(JSON.parse(options.body))
+      if (flags.failActivity) throw Error('Activity transport unavailable')
+      return Response.json({ ok: true, result: true })
+    }
     assert.ok(url.endsWith('/sendMessage') || url.endsWith('/sendPhoto'))
+    if (url.endsWith('/sendPhoto')) assert.equal(actions.at(-1)?.action, 'upload_photo')
     sent.push(typeof options.body === 'string' ? JSON.parse(options.body) : options.body)
     if (flags.lose) throw Error()
     return Response.json({ ok: true, result: { message_id: 6, chat: { id: 42 } } })
@@ -133,6 +140,7 @@ async function fixture(t) {
     cfg,
     flags,
     events,
+    actions,
     sent,
     jwt,
     sub,
@@ -180,9 +188,12 @@ test('authenticated private DMs only, signed callbacks, replay and revocation', 
     await update(patch)
   await f.bridge.drain()
   assert.equal(events.length, 0)
+  assert.deepEqual(f.actions, [])
   await update()
+  assert.deepEqual(f.actions, [{ chat_id: 42, action: 'typing' }])
   await update({ message_id: 13 })
   await update({}, undefined, 6)
+  assert.equal(f.actions.length, 1)
   flags.retry = true
   await f.bridge.drain()
   assert.equal(events.length, 1)
@@ -213,7 +224,20 @@ test('authenticated private DMs only, signed callbacks, replay and revocation', 
   assert.equal((await read()).isError, true)
 })
 
+async function assertActivityStopped(t, f, ref) {
+  const count = f.actions.length
+  // Let any prior status lapse before checking that a read cannot restart it.
+  t.mock.timers.tick(6000)
+  await f.bridge.drain()
+  const read = await f.tool('telegram_get_message', { ref })
+  assert.equal(JSON.parse(read.content[0].text).reply, 'sent')
+  t.mock.timers.tick(6000)
+  await f.bridge.drain()
+  assert.equal(f.actions.length, count)
+}
+
 test('photos stay private and compete with text for one reply slot', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.now() })
   const f = await fixture(t)
   await f.call('events/subscribe', f.sub)
   await f.update({
@@ -239,13 +263,20 @@ test('photos stay private and compete with text for one reply slot', async (t) =
   assert.equal(f.sent[0].get('photo').type, 'image/jpeg')
   assert.equal(JSON.parse(f.sent[0].get('reply_parameters')).message_id, 12)
   assert.equal(f.sent[0].get('chat_id'), '42')
+  assert.deepEqual(f.actions, [
+    { chat_id: 42, action: 'typing' },
+    { chat_id: 42, action: 'upload_photo' },
+  ])
+  await assertActivityStopped(t, f, ref)
   assert.equal((await f.tool('telegram_reply', { ref, text: 'again' })).isError, true)
   f.bridge.db.exec('UPDATE inbox SET expires=0')
   assert.equal((await f.tool('telegram_get_message', { ref })).isError, true)
 })
 
-test('captionless photos return pixels and a reply targets the original message', async (t) => {
+test('captionless photos return pixels and a failed typing request does not block the reply', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.now() })
   const f = await fixture(t)
+  f.flags.failActivity = true
   await f.call('events/subscribe', f.sub)
   await f.update({
     message_id: 41,
@@ -259,6 +290,8 @@ test('captionless photos return pixels and a reply targets the original message'
   assert.deepEqual(read.content[1], { type: 'image', mimeType: 'image/jpeg', data: jpeg })
   await f.tool('telegram_reply', { ref, text: 'Blue' })
   assert.equal(f.sent[0].reply_parameters.message_id, 41)
+  assert.deepEqual(f.actions, [{ chat_id: 42, action: 'typing' }])
+  await assertActivityStopped(t, f, ref)
 })
 
 test('callback restrictions and webhook registration preserve an existing route', async (t) => {

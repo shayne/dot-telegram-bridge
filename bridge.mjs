@@ -9,6 +9,7 @@ import {
 } from 'node:crypto'
 import { validURL, validSecret, publish } from './events.mjs'
 import { incoming, readMessage, prepareFile, validateFile } from './media.mjs'
+import { ChatActivity } from './activity.mjs'
 import { format } from './format.mjs'
 
 const day = 86400000
@@ -24,6 +25,15 @@ export class Bridge {
     this.telegram = telegram
     this.callback = callback
     this.api = 'https://api.telegram.org/bot' + config.token + '/'
+    this.activity = new ChatActivity((action, signal) =>
+      this.telegram(this.api + 'sendChatAction', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chat_id: config.owner, action }),
+        redirect: 'error',
+        signal,
+      }),
+    )
     this.db = new DatabaseSync(config.path)
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON')
     this.db.exec('CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT NOT NULL)')
@@ -78,6 +88,7 @@ export class Bridge {
     return sub
   }
   clear() {
+    this.activity.clear()
     this.db.exec(
       "BEGIN IMMEDIATE; UPDATE inbox SET body=NULL,due=NULL; DELETE FROM settings WHERE k='subscription'; COMMIT",
     )
@@ -147,9 +158,10 @@ export class Bridge {
       return 200
     const record = incoming(m)
     if (!record) return 200
-    if (!this.active()) return 503
+    const sub = this.active()
+    if (!sub) return 503
     const ref = randomUUID()
-    this.db
+    const inserted = this.db
       .prepare(
         'INSERT OR IGNORE INTO inbox(ref,update_id,mid,stamp,expires,body,due) VALUES(?,?,?,?,?,?,?)',
       )
@@ -162,6 +174,7 @@ export class Bridge {
         this.seal(ref, record),
         now,
       )
+    if (inserted.changes) this.activity.start(ref, Math.min(sub.expires, m.date * 1000 + day))
     return 200
   }
   async drain() {
@@ -184,20 +197,25 @@ export class Bridge {
           cursor: null,
         }
         try {
-          if (await publish(sub, event, this.callback))
+          if (await publish(sub, event, this.callback)) {
             this.db.prepare('UPDATE inbox SET due=NULL WHERE ref=?').run(ref)
+            return
+          }
         } catch {
           /* Retry this event ID after the lease expires. */
         }
+        this.activity.stop(ref, 'pending')
       }),
     )
   }
   message(ref) {
-    if (typeof ref !== 'string' || !this.active()) throw Error()
+    const sub = this.active()
+    if (typeof ref !== 'string' || !sub) throw Error()
     const row = this.db
       .prepare('SELECT * FROM inbox WHERE ref=? AND body IS NOT NULL AND expires>?')
       .get(ref, Date.now())
     if (!row) throw Error()
+    row.expires = Math.min(row.expires, sub.expires)
     return row
   }
   async tool(name, args) {
@@ -221,9 +239,20 @@ export class Bridge {
     const row = this.message(ref)
     if (name === 'telegram_get_message' && keys(args, ['ref'])) {
       const meta = { ref, received: new Date(row.stamp).toISOString(), reply: row.state ?? 'none' }
-      const blocks = await readMessage(this.open(ref, row.body), meta, this.telegram, this.config.token)
-      this.message(ref)
-      return blocks
+      if (!row.state) this.activity.start(ref, row.expires, 'reading')
+      try {
+        const blocks = await readMessage(
+          this.open(ref, row.body),
+          meta,
+          this.telegram,
+          this.config.token,
+        )
+        this.message(ref)
+        return blocks
+      } catch (err) {
+        this.activity.stop(ref, 'reading')
+        throw err
+      }
     }
     const file = name === 'telegram_reply_file'
     if (
@@ -247,7 +276,10 @@ export class Bridge {
     let method = 'sendMessage',
       options
     if (file) {
-      const upload = await prepareFile(args, this.telegram)
+      const upload = await prepareFile(args, this.telegram).catch((err) => {
+        this.activity.stop(ref, 'pending', 'reading')
+        throw err
+      })
       method = upload.method
       upload.body.set('chat_id', String(chat_id))
       upload.body.set('reply_parameters', JSON.stringify(reply_parameters))
@@ -266,7 +298,7 @@ export class Bridge {
     }
     // Downloading a file may have yielded to another request. Claim the reply
     // slot in one durable statement before sending any bytes to Telegram.
-    this.message(ref)
+    const current = this.message(ref)
     const claim = this.db
       .prepare(
         "UPDATE inbox SET digest=?,state='uncertain' WHERE ref=? AND state IS NULL AND body IS NOT NULL AND expires>?",
@@ -274,6 +306,7 @@ export class Bridge {
       .run(digest, ref, Date.now())
     if (!claim.changes) return previous(this.message(ref))
     let state = 'uncertain'
+    this.activity.sending(ref, current.expires, method)
     try {
       const res = await this.telegram(this.api + method, {
         method: 'POST',
@@ -292,6 +325,8 @@ export class Bridge {
       else if (res.status >= 400 && res.status < 500 && receipt.ok === false) state = 'rejected'
     } catch {
       /* A lost receipt may still mean a delivered message. */
+    } finally {
+      this.activity.stop(ref)
     }
     this.db.prepare('UPDATE inbox SET state=? WHERE ref=?').run(state, ref)
     return { ref, state }
