@@ -1,0 +1,19 @@
+{
+  "name": "dot-telegram-bridge",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.13.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "test": "node --test",
+    "webhook": "node --env-file-if-exists=.env webhook.mjs"
+  },
+  "dependencies": {
+    "ipaddr.js": "2.5.0",
+    "jose": "6.3.1",
+    "marked": "18.4.4",
+    "undici": "8.14.1"
+  }
+}
