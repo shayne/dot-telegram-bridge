@@ -138,6 +138,6 @@ if (import.meta.main) {
   mkdirSync(dirname(cfg.path), { recursive: true })
   const bridge = new Bridge(cfg)
   const http = server(cfg, bridge)
-  http.listen(cfg.port, '127.0.0.1')
+  http.listen(cfg.port, process.env.LISTEN_HOST === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1')
   setInterval(() => bridge.drain().catch(() => console.error('Inbox processing failed')), 1000)
 }

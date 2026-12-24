@@ -1,0 +1,12 @@
+**
+!package.json
+!package-lock.json
+!activity.mjs
+!bridge.mjs
+!catalog.mjs
+!config.mjs
+!events.mjs
+!format.mjs
+!media.mjs
+!server.mjs
+!webhook.mjs

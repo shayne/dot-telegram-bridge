@@ -32,7 +32,7 @@ function fileInfo(file, kind) {
     emoji: file.emoji,
   }
 }
-// Only keep the selected Telegram file handle in the encrypted record.
+// Keep Telegram file handles only in the encrypted record.
 // Incoming reply chains, filenames, URLs and captions never enter event data.
 export function incoming(m) {
   const kind = inputKinds.find((k) => m[k])
@@ -40,12 +40,11 @@ export function incoming(m) {
     ? m.photo.filter((p) => idOK(p?.file_id)).sort((a, b) => b.width * b.height - a.width * a.height)
     : []
   let file
-  if (photo.length)
-    file = fileInfo(
-      photo.find((p) => !p.file_size || p.file_size <= inlineLimit) ?? photo.at(-1),
-      'photo',
-    )
-  else if (kind) {
+  if (photo.length) {
+    const choices = photo.filter((p) => !p.file_size || p.file_size <= inlineLimit)
+    file = fileInfo(choices[0] ?? photo.at(-1), 'photo')
+    if (choices[1]) file.preview = fileInfo(choices[1], 'photo')
+  } else if (kind) {
     file = fileInfo(m[kind], kind)
     const preview = fileInfo(m[kind].thumbnail, 'photo')
     if (file && preview) file.preview = preview
@@ -132,7 +131,7 @@ async function getBytes(post, token, file) {
   return readBytes(download, inlineLimit)
 }
 export async function readMessage(record, meta, post, token) {
-  const { text, file, entities } = record
+  const { text, file, entities } = typeof record === 'string' ? { text: record } : record
   const result = { ...meta, text, entities }
   const blocks = []
   if (file) {
@@ -144,10 +143,26 @@ export async function readMessage(record, meta, post, token) {
         file.size > inlineLimit ||
         (file.kind === 'sticker' && file.mimeType !== 'image/webp'))
     try {
-      const data = await getBytes(post, token, thumbnail ? preview : file)
+      let data
+      const started = Date.now()
+      try {
+        data = await getBytes(post, token, thumbnail ? preview : file)
+        if (file.kind === 'photo' && !detect(data)?.startsWith('image/')) throw Error()
+      } catch (error) {
+        // Telegram may only disclose the original's size when we fetch it.
+        if (file.kind !== 'photo' || !preview || thumbnail || Date.now() - started > 4500) throw error
+        data = await getBytes(post, token, preview)
+        publicInfo.previewOnly = true
+        publicInfo.width = preview.width
+        publicInfo.height = preview.height
+        publicInfo.size = data.length
+      }
       const mimeType = detect(data)
       if (thumbnail) publicInfo.previewOnly = true
-      if (mimeType?.startsWith('image/')) blocks.push({ type: 'image', mimeType, data: base64(data) })
+      if (mimeType?.startsWith('image/')) {
+        publicInfo.imageIncluded = true
+        blocks.push({ type: 'image', mimeType, data: base64(data) })
+      } else if (file.kind === 'photo') publicInfo.unavailable = true
       else if (mimeType?.startsWith('audio/'))
         blocks.push({ type: 'audio', mimeType, data: base64(data) })
       else if (

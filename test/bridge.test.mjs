@@ -74,6 +74,8 @@ async function fixture(t) {
   const photo = Buffer.from(jpeg, 'base64')
   const telegram = async (url, options) => {
     if (url === 'https://files.oaiusercontent.com/sample') return new Response(photo)
+    if (url.endsWith('/getFile') && JSON.parse(options.body).file_id === 'oversized')
+      return Response.json({ ok: true, result: { file_id: 'oversized', file_size: 4000000 } })
     if (url.endsWith('/getFile'))
       return Response.json({
         ok: true,
@@ -242,13 +244,17 @@ test('photos stay private and compete with text for one reply slot', async (t) =
   await f.call('events/subscribe', f.sub)
   await f.update({
     text: undefined,
-    photo: [{ file_id: 'sample', file_unique_id: 'stable' }],
+    photo: [
+      { file_id: 'sample', file_unique_id: 'stable', width: 16, height: 16 },
+      { file_id: 'oversized', width: 2048, height: 2048 },
+    ],
     caption: 'sample caption',
   })
   await f.bridge.drain()
   const { ref } = f.events[0].data
   const read = await f.tool('telegram_get_message', { ref })
   assert.equal(JSON.parse(read.content[0].text).text, 'sample caption')
+  assert.equal(JSON.parse(read.content[0].text).attachment.previewOnly, true)
   assert.deepEqual(read.content[1], { type: 'image', mimeType: 'image/jpeg', data: jpeg })
   assert.doesNotMatch(JSON.stringify(read), /file_id|stable|refreshed|api\.telegram\.org/)
   const reply = (download_url) =>
